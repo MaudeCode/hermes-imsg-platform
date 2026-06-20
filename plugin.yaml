@@ -1,0 +1,48 @@
+name: hermes-imsg-platform
+label: iMessage via imsg
+kind: platform
+version: 1.0.0
+description: >
+  Native iMessage gateway adapter for macOS using the local imsg CLI.
+  Streams inbound Messages.app events with imsg watch and sends replies,
+  attachments, typing indicators, and tapbacks through the same local bridge.
+author: ClawPlexDFW, MaudeBot
+provides_tools:
+  - imsg
+requires_env:
+  - name: IMSG_ENABLED
+    description: "Set true to auto-enable the iMessage platform from env"
+    prompt: "Enable iMessage gateway"
+    password: false
+    category: setting
+optional_env:
+  - name: IMSG_ALLOWED_USERS
+    description: "Comma-separated allowed iMessage sender phone numbers or email handles"
+    prompt: "Allowed iMessage users"
+    password: false
+    category: setting
+  - name: IMSG_ALLOW_ALL_USERS
+    description: "Set true to allow any inbound iMessage sender"
+    prompt: "Allow all iMessage users"
+    password: false
+    category: setting
+  - name: IMSG_HOME_CHANNEL
+    description: "Default iMessage chat id, phone number, or email for notifications"
+    prompt: "iMessage home channel"
+    password: false
+    category: setting
+  - name: IMSG_REPLY_THREADING
+    description: "Reply threading mode: explicit, always, or never"
+    prompt: "Reply threading"
+    password: false
+    category: setting
+  - name: IMSG_REPLY_THREADING_TIMEOUT_SECONDS
+    description: "Timeout for automatic threaded reply attempts before falling back"
+    prompt: "Threading timeout"
+    password: false
+    category: setting
+  - name: IMSG_PLAIN_SEND_TIMEOUT_SECONDS
+    description: "Timeout for plain iMessage sends"
+    prompt: "Plain send timeout"
+    password: false
+    category: setting
