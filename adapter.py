@@ -443,7 +443,7 @@ class ImsgAdapter(BasePlatformAdapter):
             if self._last_seen_rowid is not None:
                 self._save_last_seen_rowid(self._last_seen_rowid)
 
-    async def connect(self) -> bool:
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not self._acquire_platform_lock(PLATFORM_NAME, PLATFORM_NAME, "imsg adapter"):
             return False
         self._running = True
@@ -838,16 +838,47 @@ class ImsgAdapter(BasePlatformAdapter):
                 _redact(chat_id),
                 rich_result.error or "unknown error",
             )
-        return await self._send_plain(chat_id, content)
+        return await self._send_plain(
+            chat_id,
+            content,
+            try_bridge=not rich_requested,
+        )
 
-    async def _send_plain(self, chat_id: str, content: str) -> SendResult:
+    async def _send_plain(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        try_bridge: bool = True,
+    ) -> SendResult:
         if not content:
             return SendResult(success=False, error="empty content")
+
+        is_existing_chat = str(chat_id).isdigit() or str(chat_id).startswith(
+            ("iMessage;-;", "any;-;")
+        )
+        if try_bridge and is_existing_chat:
+            bridge_result = await self.send_rich(
+                chat_id=chat_id,
+                text=content,
+                timeout=self.plain_send_timeout,
+            )
+            if bridge_result.success:
+                return bridge_result
+            logger.warning(
+                "imsg bridge send failed for %s; falling back to AppleScript: %s",
+                _redact(chat_id),
+                bridge_result.error or "unknown error",
+            )
+
         body = _render_markdown_for_imessage(content) if self.unicode_format else content
         if len(body) > MAX_MESSAGE_LENGTH:
             body = f"{body[: MAX_MESSAGE_LENGTH - 3]}..."
 
-        params: dict[str, Any] = {"text": body}
+        # Direct addresses and bridge failures use imsg's bounded public
+        # AppleScript transport. Set it explicitly rather than inheriting
+        # imsg's runtime-dependent auto selection.
+        params: dict[str, Any] = {"text": body, "transport": "applescript"}
         if str(chat_id).isdigit():
             params["chat_id"] = int(chat_id)
         elif str(chat_id).startswith("iMessage;-;") or str(chat_id).startswith("any;-;"):
@@ -856,9 +887,12 @@ class ImsgAdapter(BasePlatformAdapter):
             params["to"] = str(chat_id)
             params["service"] = self.default_service
 
+        before_rowid = self._current_max_rowid()
         try:
             result = await self._rpc_call("send", params)
             message_id = str(result.get("id") or result.get("messageId") or "")
+            if not message_id:
+                message_id = self._latest_outbound_message_guid_after(chat_id, before_rowid)
             return SendResult(success=True, message_id=message_id, raw_response=result)
         except Exception as exc:
             logger.warning("imsg send failed: %s", exc)
@@ -1095,6 +1129,78 @@ class ImsgAdapter(BasePlatformAdapter):
             return guid
         except Exception as exc:
             logger.debug("could not resolve imsg message rowid %s to guid: %s", rowid, exc)
+            return ""
+
+    def _chat_rowid_for_chat_id(self, chat_id: str) -> Optional[int]:
+        value = str(chat_id or "").strip()
+        if not value:
+            return None
+        if value.isdigit():
+            return int(value)
+        cached = CHAT_ROWID_BY_IDENTIFIER.get(value)
+        if cached:
+            return cached
+        try:
+            db_path = Path(os.path.expanduser(self.db_path))
+            if not db_path.is_file():
+                return None
+            identifiers = [value]
+            if value.startswith("iMessage;-;") or value.startswith("any;-;"):
+                query = "select rowid from chat where guid = ? limit 1"
+                params: tuple[Any, ...] = (value,)
+            else:
+                normalized = _normalize_phone(value) if "@" not in value else value
+                if normalized and normalized != value:
+                    identifiers.append(normalized)
+                query = (
+                    "select rowid from chat where chat_identifier in "
+                    f"({','.join('?' for _ in identifiers)}) "
+                    "order by rowid desc limit 1"
+                )
+                params = tuple(identifiers)
+            uri = f"file:{db_path}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+                row = conn.execute(query, params).fetchone()
+            rowid = self._coerce_rowid(row[0] if row else None)
+            if rowid:
+                CHAT_ROWID_BY_IDENTIFIER[value] = rowid
+            return rowid
+        except Exception as exc:
+            logger.debug("could not resolve imsg chat id %s to rowid: %s", _redact(value), exc)
+            return None
+
+    def _latest_outbound_message_guid_after(self, chat_id: str, after_rowid: Optional[int]) -> str:
+        chat_rowid = self._chat_rowid_for_chat_id(chat_id)
+        if not chat_rowid:
+            return ""
+        try:
+            db_path = Path(os.path.expanduser(self.db_path))
+            if not db_path.is_file():
+                return ""
+            uri = f"file:{db_path}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+                row = conn.execute(
+                    """
+                    select m.rowid, m.guid
+                    from message m
+                    join chat_message_join cmj on cmj.message_id = m.rowid
+                    where cmj.chat_id = ?
+                      and m.is_from_me = 1
+                      and m.rowid > ?
+                    order by m.rowid desc
+                    limit 1
+                    """,
+                    (chat_rowid, int(after_rowid or 0)),
+                ).fetchone()
+            if not row:
+                return ""
+            rowid = str(row[0])
+            guid = str(row[1] or "")
+            if guid:
+                MESSAGE_GUID_BY_ROWID[rowid] = guid
+            return guid
+        except Exception as exc:
+            logger.debug("could not resolve latest outbound imsg message for %s: %s", _redact(chat_id), exc)
             return ""
 
     async def get_capabilities(self) -> dict[str, Any]:
@@ -1387,6 +1493,14 @@ class ImsgAdapter(BasePlatformAdapter):
             "--json",
         ]
         return await self._run_send_command(args, timeout=20.0)
+
+    async def edit_imsg_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        content: str,
+    ) -> SendResult:
+        return await self.edit_message(chat_id, message_id, content)
 
     async def unsend_message(
         self,

@@ -88,8 +88,9 @@ The legacy `use_rich_replies: true` setting is still accepted as an alias for
 ## Agent Usage
 
 The agent should use `action: "send"` for outbound iMessages. It should not
-choose a transport. The adapter decides between reliable plain RPC send and
-`send-rich` from the requested features.
+choose a transport. For existing chats, the adapter uses imsg's IMCore bridge
+for both plain and rich sends. Direct addresses and bridge failures fall back
+to imsg's bounded AppleScript RPC transport.
 
 Plain text:
 

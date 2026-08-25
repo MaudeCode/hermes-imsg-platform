@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import importlib
 import importlib.util
 import json
@@ -87,6 +88,11 @@ def _make_line(**overrides) -> str:
     }
     payload.update(overrides)
     return json.dumps(payload)
+
+
+def test_connect_accepts_gateway_reconnect_kwarg():
+    signature = inspect.signature(ImsgAdapter.connect)
+    assert "is_reconnect" in signature.parameters
 
 
 def test_helpers_redact_and_normalize_phone():
@@ -282,48 +288,77 @@ def test_handle_watch_line_allows_configured_group():
     assert event.source.chat_id == "9"
 
 
-def test_send_uses_numeric_chat_id_in_rpc(monkeypatch):
+def test_plain_send_uses_bridge_for_existing_chat(monkeypatch):
+    CHAT_GUID_BY_ROWID.clear()
     adapter = ImsgAdapter(_make_config(unicode_format=False))
     captured = {}
 
-    async def fake_rpc(method, params):
-        captured["method"] = method
-        captured["params"] = params
-        return {"id": "message-1"}
+    async def fake_run(cli_path, args, *, timeout):
+        captured["args"] = args
+        captured["timeout"] = timeout
+        return 0, '{"guid":"message-1"}', ""
 
-    monkeypatch.setattr(adapter, "_rpc_call", fake_rpc)
+    monkeypatch.setattr(imsg_adapter_module, "_run_imsg", fake_run)
 
     result = asyncio.run(adapter.send("4", "hello"))
 
     assert result.success is True
     assert result.message_id == "message-1"
-    assert captured == {
-        "method": "send",
-        "params": {"text": "hello", "chat_id": 4},
-    }
+    assert captured["args"] == [
+        "send-rich",
+        "--chat",
+        "4",
+        "--json",
+        "--text",
+        "hello",
+    ]
+    assert captured["timeout"] == 20.0
+
+
+def test_plain_bridge_failure_falls_back_to_applescript(monkeypatch):
+    adapter = ImsgAdapter(_make_config(unicode_format=False))
+    calls = []
+
+    async def fake_send_rich(*_args, **_kwargs):
+        calls.append("bridge")
+        return imsg_adapter_module.SendResult(success=False, error="bridge unavailable")
+
+    async def fake_rpc(method, params):
+        calls.append((method, params))
+        return {"id": "message-1"}
+
+    monkeypatch.setattr(adapter, "send_rich", fake_send_rich)
+    monkeypatch.setattr(adapter, "_rpc_call", fake_rpc)
+
+    result = asyncio.run(adapter.send("4", "hello"))
+
+    assert result.success is True
+    assert calls == [
+        "bridge",
+        (
+            "send",
+            {"text": "hello", "transport": "applescript", "chat_id": 4},
+        ),
+    ]
 
 
 def test_send_reply_uses_plain_path_by_default(monkeypatch):
     adapter = ImsgAdapter(_make_config(unicode_format=False))
     captured = {}
 
-    async def fake_rpc(method, params):
-        captured["method"] = method
-        captured["params"] = params
-        return {"id": "message-1"}
+    async def fake_send_rich(*_args, **kwargs):
+        captured.update(kwargs)
+        return imsg_adapter_module.SendResult(success=True, message_id="message-1")
 
-    async def fake_send_rich(*_args, **_kwargs):
-        raise AssertionError("send_rich should not be used for default replies")
-
-    monkeypatch.setattr(adapter, "_rpc_call", fake_rpc)
     monkeypatch.setattr(adapter, "send_rich", fake_send_rich)
 
     result = asyncio.run(adapter.send("4", "hello", reply_to="reply-guid"))
 
     assert result.success is True
     assert captured == {
-        "method": "send",
-        "params": {"text": "hello", "chat_id": 4},
+        "chat_id": "4",
+        "text": "hello",
+        "timeout": 20.0,
     }
 
 
@@ -517,7 +552,7 @@ def test_reply_threading_always_retries_each_message_after_failure(monkeypatch):
             ],
             8.0,
         ),
-        ("rpc", "send", {"text": "hello", "chat_id": 4}),
+        ("rpc", "send", {"text": "hello", "transport": "applescript", "chat_id": 4}),
         (
             "run",
             [
@@ -546,12 +581,13 @@ def test_reply_threading_always_retries_each_message_after_failure(monkeypatch):
             ],
             8.0,
         ),
-        ("rpc", "send", {"text": "again", "chat_id": 4}),
+        ("rpc", "send", {"text": "again", "transport": "applescript", "chat_id": 4}),
     ]
 
 
 def test_plain_send_uses_default_service_only_for_address(monkeypatch):
     adapter = ImsgAdapter(_make_config(unicode_format=False, default_service="sms"))
+    address = "+1" + "555" + "555" + "0100"
     captured = {}
 
     async def fake_rpc(method, params):
@@ -566,23 +602,25 @@ def test_plain_send_uses_default_service_only_for_address(monkeypatch):
     assert result.success is True
     assert captured == {
         "method": "send",
-        "params": {"text": "hello", "to": "+15555550100", "service": "sms"},
+        "params": {
+            "text": "hello",
+            "transport": "applescript",
+            "to": address,
+            "service": "sms",
+        },
     }
 
 
 def test_reply_threading_never_ignores_explicit_reply_to(monkeypatch):
     adapter = ImsgAdapter(_make_config(unicode_format=False, reply_threading="never"))
-    calls = []
+    captured = {}
 
-    async def fake_run(*_args, **_kwargs):
-        raise AssertionError("rich transport should not be used")
-
-    async def fake_rpc(method, params):
-        calls.append((method, params))
-        return {"id": "message-1"}
+    async def fake_run(cli_path, args, *, timeout):
+        captured["args"] = args
+        captured["timeout"] = timeout
+        return 0, '{"guid":"message-1"}', ""
 
     monkeypatch.setattr(imsg_adapter_module, "_run_imsg", fake_run)
-    monkeypatch.setattr(adapter, "_rpc_call", fake_rpc)
 
     result = asyncio.run(
         adapter.send(
@@ -594,22 +632,26 @@ def test_reply_threading_never_ignores_explicit_reply_to(monkeypatch):
     )
 
     assert result.success is True
-    assert calls == [("send", {"text": "hello", "chat_id": 4})]
+    assert captured["args"] == [
+        "send-rich",
+        "--chat",
+        "4",
+        "--json",
+        "--text",
+        "hello",
+    ]
+    assert captured["timeout"] == 20.0
 
 
 def test_false_boolean_rich_metadata_does_not_force_rich(monkeypatch):
     adapter = ImsgAdapter(_make_config(unicode_format=False))
     captured = {}
 
-    async def fake_rpc(method, params):
-        captured["method"] = method
-        captured["params"] = params
-        return {"id": "message-1"}
+    async def fake_run(cli_path, args, *, timeout):
+        captured["args"] = args
+        captured["timeout"] = timeout
+        return 0, '{"guid":"message-1"}', ""
 
-    async def fake_run(*_args, **_kwargs):
-        raise AssertionError("rich transport should not be used")
-
-    monkeypatch.setattr(adapter, "_rpc_call", fake_rpc)
     monkeypatch.setattr(imsg_adapter_module, "_run_imsg", fake_run)
 
     result = asyncio.run(
@@ -617,7 +659,15 @@ def test_false_boolean_rich_metadata_does_not_force_rich(monkeypatch):
     )
 
     assert result.success is True
-    assert captured["params"] == {"text": "hello", "chat_id": 4}
+    assert captured["args"] == [
+        "send-rich",
+        "--chat",
+        "4",
+        "--json",
+        "--text",
+        "hello",
+    ]
+    assert captured["timeout"] == 20.0
 
 
 def test_send_uses_rich_path_when_imsg_metadata_is_present(monkeypatch):
@@ -739,7 +789,7 @@ def test_send_falls_back_to_plain_when_text_rich_send_fails(monkeypatch):
         (
             "rpc",
             "send",
-            {"text": "pew pew", "chat_id": 4},
+            {"text": "pew pew", "transport": "applescript", "chat_id": 4},
         ),
     ]
 
@@ -902,7 +952,7 @@ def test_message_action_commands_build_expected_imsg_invocations(monkeypatch):
 
     asyncio.run(adapter.tapback("chat-guid", "msg-guid", "❤️"))
     asyncio.run(adapter.tapback("chat-guid", "msg-guid", "like", remove=True))
-    asyncio.run(adapter.edit_message("chat-guid", "msg-guid", "updated"))
+    asyncio.run(adapter.edit_imsg_message("chat-guid", "msg-guid", "updated"))
     asyncio.run(adapter.unsend_message("chat-guid", "msg-guid"))
     assert asyncio.run(adapter.delete_message("chat-guid", "msg-guid")) is True
     asyncio.run(adapter.notify_anyways("chat-guid", "msg-guid"))
@@ -943,6 +993,47 @@ def test_message_action_commands_build_expected_imsg_invocations(monkeypatch):
         ["delete-message", "--chat", "chat-guid", "--message", "msg-guid", "--json"],
         ["notify-anyways", "--chat", "chat-guid", "--message", "msg-guid", "--json"],
     ]
+
+
+def test_imsg_platform_keeps_streaming_disabled_but_exposes_progress_edit():
+    assert ImsgAdapter.SUPPORTS_MESSAGE_EDITING is False
+    assert callable(ImsgAdapter(_make_config()).edit_imsg_message)
+
+
+def test_plain_send_resolves_missing_rpc_message_id_from_chat_db(monkeypatch, tmp_path):
+    db_path = tmp_path / "chat.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("create table chat (ROWID integer primary key, guid text, chat_identifier text)")
+        conn.execute("create table message (ROWID integer primary key, guid text, is_from_me integer)")
+        conn.execute("create table chat_message_join (chat_id integer, message_id integer)")
+        conn.execute(
+            "insert into chat (ROWID, guid, chat_identifier) values (?, ?, ?)",
+            (4, "iMessage;-;+15555550100", "+15555550100"),
+        )
+        conn.execute(
+            "insert into message (ROWID, guid, is_from_me) values (?, ?, ?)",
+            (11, "MESSAGE-GUID-11", 1),
+        )
+        conn.execute(
+            "insert into chat_message_join (chat_id, message_id) values (?, ?)",
+            (4, 11),
+        )
+
+    adapter = ImsgAdapter(_make_config(db_path=str(db_path), unicode_format=False))
+    calls = []
+
+    async def fake_rpc(method, params):
+        calls.append((method, params))
+        return {"status": "sent"}
+
+    monkeypatch.setattr(adapter, "_current_max_rowid", lambda: 10)
+    monkeypatch.setattr(adapter, "_rpc_call", fake_rpc)
+
+    result = asyncio.run(adapter._send_plain("4", "hello", try_bridge=False))
+
+    assert result.success is True
+    assert result.message_id == "MESSAGE-GUID-11"
+    assert calls == [("send", {"text": "hello", "transport": "applescript", "chat_id": 4})]
 
 
 def test_search_identity_and_chat_management_commands(monkeypatch):

@@ -233,7 +233,7 @@ async def _handle_imsg_async(args: dict[str, Any], **_kw: Any) -> str:
         chat_id = _require_chat(args)
         if not chat_id:
             return tool_error("chat_id is required for edit")
-        result = await adapter.edit_message(chat_id, str(args.get("message_id") or ""), str(args.get("text") or ""))
+        result = await adapter.edit_imsg_message(chat_id, str(args.get("message_id") or ""), str(args.get("text") or ""))
         return tool_result(result.__dict__) if result.success else tool_error(result.error or "edit failed")
     if action == "unsend":
         chat_id = _require_chat(args)
